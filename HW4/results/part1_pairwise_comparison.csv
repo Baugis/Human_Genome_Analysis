@@ -1,0 +1,13 @@
+"geo_id","comparison","pearson_vst","spearman_vst","median_abs_lfc","n_gt_2fold","pct_gt_2fold"
+"GSM1275866","Provided vs featureCounts",0.9343,0.9278,0.1378,2760,17.03
+"GSM1275866","Provided vs Salmon",0.953,0.952,0.0891,2366,14.6
+"GSM1275866","featureCounts vs Salmon",0.9564,0.9536,0.1368,2031,12.53
+"GSM1275868","Provided vs featureCounts",0.9369,0.9283,0.1484,2763,17.05
+"GSM1275868","Provided vs Salmon",0.9547,0.9513,0.0948,2375,14.65
+"GSM1275868","featureCounts vs Salmon",0.9595,0.9562,0.1554,1976,12.19
+"GSM1275871","Provided vs featureCounts",0.937,0.9286,0.1545,2776,17.13
+"GSM1275871","Provided vs Salmon",0.9545,0.951,0.0929,2397,14.79
+"GSM1275871","featureCounts vs Salmon",0.9589,0.9557,0.1539,1982,12.23
+"GSM1275874","Provided vs featureCounts",0.9344,0.9285,0.1575,2835,17.49
+"GSM1275874","Provided vs Salmon",0.9529,0.9523,0.112,2402,14.82
+"GSM1275874","featureCounts vs Salmon",0.9567,0.9543,0.137,2052,12.66

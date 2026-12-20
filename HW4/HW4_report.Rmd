@@ -1,0 +1,945 @@
+---
+title: "HW4: Žmogaus kvėpavimo takų lygiųjų raumenų ląstelių (GSE52778) RNR-seq analizė"
+author: "Augustinas Voitekėnas"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: false
+    theme: cosmo
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  message    = FALSE,
+  warning    = FALSE,
+  fig.align  = "center"
+)
+```
+
+## 0. Tikslas, duomenys ir aplinkos paruošimas
+
+Šio darbo tikslas — atlikti žmogaus kvėpavimo takų lygiųjų raumenų ląstelių RNR-seq duomenų (`GSE52778`) žvalgomąją analizę lyginant kvantifikavimo metodus, nustatyti diferencialiai išreikštus genus (DEG) veikiant deksametazonui (`DESeq2`) ir įvertinti jų biologinę funkciją per **GO Biological Process (ORA)** bei **MSigDB Hallmark (GSEA)**.
+
+* **Pateikta matrica (`data/DEG_data_lung_V3.tsv`):** 16 mėginių (4 donorai: `N61311`, `N052611`, `N080611`, `N061011` × 4 eksperimentinės sąlygos: `Control`, `Alb`, `Dex`, `Alb_Dex`), NCBI Entrez genų ID. Šis failas pagal užduoties reikalavimus nėra keliamas į GitHub saugyklą.
+* **HW3 savarankiškai apdoroti duomenys (`hw3_data/`):** 4 poriniai (`PAIRED`) mėginiai (`SRR1039512`, `SRR1039514`, `SRR1039517`, `SRR1039520`), sukvantifikuoti dviem metodais — **STAR + `featureCounts`** (`hw3_data/featureCounts_clean.tsv`, kompaktiška kopija be egzonų koordinačių stulpelių dėl GitHub 100 MB ribos) ir **Salmon** (`hw3_data/quant/salmon/*/quant.sf`, suvesta į genų lygį per `tximport` su `hw3_data/tx2gene.tsv`).
+
+```{r load-packages}
+# Reprodukuojamumui fiksuojame atsitiktinių skaičių sėklą (svarbu GSEA ir geom_jitter)
+set.seed(42)
+
+# Užkrauname reikalingus CRAN ir Bioconductor paketus (turi būti įdiegti iš anksto)
+pkgs <- c(
+  "readr", "dplyr", "ggplot2", "pheatmap", "msigdbr", "rentrez",
+  "GEOquery", "SummarizedExperiment", "tximport", "DESeq2", "apeglm",
+  "org.Hs.eg.db", "AnnotationDbi", "clusterProfiler", "enrichplot", "knitr"
+)
+invisible(lapply(pkgs, function(p) {
+  suppressPackageStartupMessages(library(p, character.only = TRUE))
+}))
+
+# Aplankai eksportuojamiems grafikams ir rezultatų lentelėms
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+```
+
+---
+
+## 1. Duomenų integracija ir žvalgomoji analizė (24 profiliai)
+
+### 1.1. Duomenų nuskaitymas, ID suvienodinimas ir matricos sujungimas
+
+Kadangi pateiktoje matricoje naudojami NCBI **Entrez** genų ID, o HW3 rezultatuose — versijuoti **Ensembl** ID (GENCODE v50), pirmiausia nuimame versijos ir `_PAR_Y` priesagas (`sub("\\..*$", "", ids)`), susumuojame sutapusius ID (`rowsum`) ir per `org.Hs.eg.db` susiejame su Entrez ID (`multiVals = "first"`, kad išvengtume skaitymų dubliavimo). `Salmon` transkriptų įverčius suvedame į genų lygį per `tximport(..., countsFromAbundance = "no")`, išlaikydami pradinį skaitymų mastelį.
+
+```{r part1-load-and-integrate}
+# Pateikta 16 mėginių matrica
+counts <- read.delim("data/DEG_data_lung_V3.tsv", row.names = 1)
+
+# GSE52778 mėginių metaduomenys (skaitomi iš kešo arba parsisiunčiami iš NCBI GEO)
+meta_file <- "samples_metadata.csv"
+if (!file.exists(meta_file)) {
+  gse   <- getGEO("GSE52778", GSEMatrix = TRUE)
+  pheno <- as.data.frame(colData(gse[[1]]))
+  idx   <- match(colnames(counts), pheno$geo_accession)
+  stopifnot(!any(is.na(idx)))
+
+  treatment_map <- c(
+    "Untreated"               = "Control",
+    "Dexamethasone"           = "Dex",
+    "Albuterol"               = "Alb",
+    "Albuterol_Dexamethasone" = "Alb_Dex"
+  )
+
+  metadata <- data.frame(
+    sample_id        = as.character(pheno$geo_accession[idx]),
+    donor            = as.character(pheno$cell.line.ch1[idx]),
+    treatment        = unname(treatment_map[as.character(pheno$treatment.ch1[idx])]),
+    method           = "Provided",
+    stringsAsFactors = FALSE
+  )
+  stopifnot(all(colnames(counts) == metadata$sample_id), !any(is.na(metadata$treatment)))
+  write.csv(metadata, meta_file, row.names = FALSE)
+} else {
+  metadata <- read.csv(meta_file, stringsAsFactors = FALSE)
+  stopifnot(all(colnames(counts) == metadata$sample_id))
+}
+
+# HW3 featureCounts (iš kompaktiškos kopijos) ir Salmon (per tximport)
+srrs    <- c("SRR1039512", "SRR1039514", "SRR1039517", "SRR1039520")
+fc_slim <- read.delim("hw3_data/featureCounts_clean.tsv",
+                      row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+fc_counts <- fc_slim[, srrs]
+
+salmon_files <- file.path("hw3_data/quant/salmon", srrs, "quant.sf")
+names(salmon_files) <- srrs
+stopifnot(all(file.exists(salmon_files)))
+
+tx2gene <- read.delim("hw3_data/tx2gene.tsv", stringsAsFactors = FALSE)
+txi <- tximport(
+  files               = salmon_files,
+  type                = "salmon",
+  tx2gene             = tx2gene,
+  countsFromAbundance = "no"
+)
+salmon_counts <- round(txi$counts)
+
+# Ensembl -> Entrez konvertavimas (su sumavimu per dublikatus)
+clean_ensembl <- function(ids) sub("\\..*$", "", ids)
+
+fc_mat     <- rowsum(as.matrix(fc_counts[, srrs]),     group = clean_ensembl(rownames(fc_counts)))
+salmon_mat <- rowsum(as.matrix(salmon_counts[, srrs]), group = clean_ensembl(rownames(salmon_counts)))
+
+all_ens <- union(rownames(fc_mat), rownames(salmon_mat))
+ens_to_entrez <- AnnotationDbi::mapIds(
+  org.Hs.eg.db, keys = all_ens,
+  column = "ENTREZID", keytype = "ENSEMBL", multiVals = "first"
+)
+
+map_to_entrez <- function(mat, mapping) {
+  entrez <- unname(mapping[rownames(mat)])
+  keep   <- !is.na(entrez)
+  rowsum(mat[keep, , drop = FALSE], group = entrez[keep])
+}
+
+fc_entrez     <- map_to_entrez(fc_mat, ens_to_entrez)
+salmon_entrez <- map_to_entrez(salmon_mat, ens_to_entrez)
+
+pct_kept_fc  <- round(100 * colSums(fc_entrez) / colSums(fc_mat), 2)
+pct_kept_sal <- round(100 * colSums(salmon_entrez) / colSums(salmon_mat), 2)
+
+# SRR -> GSM susiejimas (kešuojamas srr_gsm_map.csv)
+srr_file <- "srr_gsm_map.csv"
+if (!file.exists(srr_file)) {
+  search_res  <- rentrez::entrez_search(db = "sra", term = paste(srrs, collapse = " OR "))
+  runinfo_csv <- rentrez::entrez_fetch(db = "sra", id = search_res$ids,
+                                       rettype = "runinfo", retmode = "text")
+  sra_map <- read.csv(text = runinfo_csv, stringsAsFactors = FALSE)
+  sra_map <- sra_map[, c("Run", "Experiment", "SampleName", "LibraryLayout")]
+  write.csv(sra_map, srr_file, row.names = FALSE)
+} else {
+  sra_map <- read.csv(srr_file, stringsAsFactors = FALSE)
+}
+sra_map <- sra_map[match(srrs, sra_map$Run), ]
+stopifnot(!any(is.na(sra_map$SampleName)))
+
+# Bendrų Entrez genų sankirta ir 24 profilių matrica
+common_genes <- Reduce(intersect, list(rownames(counts), rownames(fc_entrez), rownames(salmon_entrez)))
+
+mat_prov   <- as.matrix(counts[common_genes, metadata$sample_id])
+mat_fc     <- fc_entrez[common_genes, srrs]
+mat_salmon <- salmon_entrez[common_genes, srrs]
+
+colnames(mat_prov)   <- paste0(metadata$sample_id, "_Provided")
+colnames(mat_fc)     <- paste0(sra_map$SampleName, "_featureCounts")
+colnames(mat_salmon) <- paste0(sra_map$SampleName, "_Salmon")
+
+counts_24 <- cbind(mat_prov, mat_fc, mat_salmon)
+
+make_hw3_meta <- function(method_name) {
+  m_idx <- match(sra_map$SampleName, metadata$sample_id)
+  stopifnot(!any(is.na(m_idx)))
+  data.frame(
+    sample_id        = paste0(sra_map$SampleName, "_", method_name),
+    geo_id           = sra_map$SampleName,
+    srr_id           = sra_map$Run,
+    donor            = metadata$donor[m_idx],
+    treatment        = metadata$treatment[m_idx],
+    method           = method_name,
+    stringsAsFactors = FALSE
+  )
+}
+
+meta_prov <- data.frame(
+  sample_id        = paste0(metadata$sample_id, "_Provided"),
+  geo_id           = metadata$sample_id,
+  srr_id           = NA_character_,
+  donor            = metadata$donor,
+  treatment        = metadata$treatment,
+  method           = "Provided",
+  stringsAsFactors = FALSE
+)
+
+metadata_24 <- rbind(meta_prov, make_hw3_meta("featureCounts"), make_hw3_meta("Salmon"))
+stopifnot(ncol(counts_24) == 24, nrow(metadata_24) == 24,
+          all(colnames(counts_24) == metadata_24$sample_id))
+
+write.table(counts_24, "counts_24.tsv", sep = "\t", quote = FALSE, col.names = NA)
+write.csv(metadata_24, "metadata_24.csv", row.names = FALSE)
+
+# Trumpa suvestinė konvertavimo statistikai
+id_summary <- data.frame(
+  Rodiklis = c(
+    "Unikalūs Ensembl ID (featureCounts / Salmon)",
+    "Ensembl ID be Entrez atitikmens (NA)",
+    "Unikalūs Entrez ID (Provided / featureCounts / Salmon)",
+    "Išlikusių skaitymų dalis, featureCounts (min–max)",
+    "Išlikusių skaitymų dalis, Salmon (min–max)",
+    "Bendrų Entrez genų visuose 3 šaltiniuose"
+  ),
+  Reiksme = c(
+    paste0(nrow(fc_mat), " / ", nrow(salmon_mat)),
+    paste0(sum(is.na(ens_to_entrez)), " iš ", length(all_ens),
+           " (", round(100 * mean(is.na(ens_to_entrez)), 2), " %)"),
+    paste0(nrow(counts), " / ", nrow(fc_entrez), " / ", nrow(salmon_entrez)),
+    paste0(min(pct_kept_fc), "–", max(pct_kept_fc), " %"),
+    paste0(min(pct_kept_sal), "–", max(pct_kept_sal), " %"),
+    as.character(length(common_genes))
+  )
+)
+knitr::kable(id_summary, row.names = FALSE, caption = "Genų ID suvienodinimo ir 24 profilių integracijos suvestinė")
+```
+
+Nors konvertuojant iš Ensembl į Entrez iškrito maždaug pusė GENCODE v50 ID (`r round(100 * mean(is.na(ens_to_entrez)), 1)` %), tai daugiausia buvo nekoduojantys ar silpnai išreikšti įrašai, todėl faktiškai išliko **`r min(pct_kept_fc)`–`r max(pct_kept_fc)` %** (`featureCounts`) ir **`r min(pct_kept_sal)`–`r max(pct_kept_sal)` %** (`Salmon`) visų skaitymų. Galutinė integruota matrica (`counts_24.tsv`) apima **`r nrow(counts_24)`** bendrų Entrez genų ir **24** profilius.
+
+```{r part1-metadata-table}
+knitr::kable(metadata_24, row.names = FALSE, caption = "24 profilių metaduomenų lentelė (metadata_24.csv)")
+```
+
+### 1.2. Metodų palyginimas: bibliotekų dydžiai ir išreikštų genų skaičius
+
+```{r part1-library-metrics, fig.width=8.5, fig.height=4.8}
+shared_gsms <- sra_map$SampleName
+
+metrics_24 <- data.frame(
+  sample_id        = metadata_24$sample_id,
+  geo_id           = metadata_24$geo_id,
+  method           = metadata_24$method,
+  library_size     = colSums(counts_24),
+  expressed_ge10   = colSums(counts_24 >= 10),
+  zero_genes       = colSums(counts_24 == 0),
+  row.names        = NULL,
+  stringsAsFactors = FALSE
+)
+write.csv(metrics_24, "results/part1_library_and_expressed_metrics.csv", row.names = FALSE)
+
+metrics_shared <- dplyr::filter(metrics_24, geo_id %in% shared_gsms)
+metrics_shared$method <- factor(metrics_shared$method,
+                                levels = c("Provided", "featureCounts", "Salmon"))
+
+knitr::kable(
+  metrics_shared[, c("sample_id", "geo_id", "method", "library_size", "expressed_ge10", "zero_genes")],
+  row.names = FALSE,
+  caption = "Bibliotekų dydžiai, išreikšti genai (≥ 10 skaitymų) ir nuliniai genai 4 bendruose GSM mėginiuose"
+)
+
+p_lib_24 <- ggplot(metrics_shared, aes(x = geo_id, y = library_size / 1e6, fill = method)) +
+  geom_col(position = "dodge", width = 0.72) +
+  labs(
+    title = "Bibliotekų dydžiai 4 bendruose GSM mėginiuose (27 918 bendrų genų)",
+    x     = "GEO mėginys (GSM)",
+    y     = "Bendras skaitymų skaičius (mln.)",
+    fill  = "Metodas"
+  ) +
+  theme_bw(base_size = 12)
+
+print(p_lib_24)
+ggsave("figures/part1_library_sizes.png", p_lib_24, width = 8.5, height = 5, dpi = 300)
+```
+
+**Bibliotekų dydžių grafiko aptarimas:** pirmuosiuose trijuose mėginiuose (`GSM1275866` / `SRR1039512`, `GSM1275868` / `SRR1039514`, `GSM1275871` / `SRR1039517`) metodų santykis labai stabilus — `Salmon` yra tik ~2–3 % žemiau nei `Provided`, o `featureCounts` ~12–13 % žemiau. Taip pat `Salmon` aptinka panašų skaičių išreikštų genų (≥ 10 skaitymų) kaip `Provided` (~15,1–15,4 tūkst.), o `featureCounts` — maždaug 1 000 genų mažiau (~14,0–14,3 tūkst.). Ryškiausia išimtis yra **`GSM1275874` (`SRR1039520`)**, kurio HW3 bibliotekos abiejuose įrankiuose yra beveik perpus mažesnės (`16,40 mln.` `featureCounts` ir `18,31 mln.` `Salmon` vs `29,88 mln.` `Provided`), o išreikštų genų skaičius nukrenta iki `13 751` ir `14 625`. NCBI SRA duomenyse šis mėginys turi trumpesnį vidutinį skaitymų ilgį (`avgLength = 101` vs `126` kituose trijuose), todėl šį praradimą tikėtina lėmė griežtesnis ilgio filtravimas HW3 *trimming* etape. Mėginio tapatybė vis tiek išliko teisinga (`GSM1275874_Salmon` labiausiai koreliuoja būtent su `GSM1275874_Provided`).
+
+### 1.3. Normalizacija (`VST`), PCA ir koreliacijų šilumos žemėlapis
+
+Kadangi 24 profiliuose yra techniniai tų pačių 4 mėginių pakartojimai, čia `DESeq2` naudojame tik normalizacijai ir dispersijos stabilizavimui (`design = ~ 1`, `vst(..., blind = TRUE)`), o ne statistiniam testavimui.
+
+```{r part1-pca-heatmap, fig.width=9, fig.height=6}
+metadata_24$donor     <- factor(metadata_24$donor)
+metadata_24$treatment <- factor(metadata_24$treatment, levels = c("Control", "Alb", "Dex", "Alb_Dex"))
+metadata_24$method    <- factor(metadata_24$method, levels = c("Provided", "featureCounts", "Salmon"))
+
+stopifnot(all(counts_24 == round(counts_24)))
+counts_24_int <- counts_24
+storage.mode(counts_24_int) <- "integer"
+
+dds_24 <- DESeqDataSetFromMatrix(countData = counts_24_int, colData = metadata_24, design = ~ 1)
+keep_24 <- rowSums(DESeq2::counts(dds_24) >= 10) >= 4
+dds_24_filt <- dds_24[keep_24, ]
+
+vsd_24 <- vst(dds_24_filt, blind = TRUE)
+
+pca_data    <- plotPCA(vsd_24, intgroup = c("geo_id", "donor", "treatment", "method"), returnData = TRUE)
+percent_var <- round(100 * attr(pca_data, "percentVar"), 1)
+pca_pairs   <- dplyr::filter(pca_data, geo_id %in% shared_gsms)
+
+p_pca_24 <- ggplot(pca_data, aes(x = PC1, y = PC2, color = donor, shape = method)) +
+  geom_line(data = pca_pairs, aes(x = PC1, y = PC2, group = geo_id),
+            inherit.aes = FALSE, color = "grey60", linewidth = 0.5, alpha = 0.8) +
+  geom_point(size = 3.5, alpha = 0.9) +
+  geom_text(aes(label = treatment), vjust = -1.1, size = 2.5, show.legend = FALSE) +
+  labs(
+    title = "PCA: 16 pateiktų ir 8 HW3 profiliai (VST, 500 kintamiausių genų)",
+    x     = paste0("PC1 (", percent_var[1], "%)"),
+    y     = paste0("PC2 (", percent_var[2], "%)"),
+    color = "Donoras",
+    shape = "Metodas"
+  ) +
+  theme_bw(base_size = 12)
+
+print(p_pca_24)
+ggsave("figures/part1_pca_24.png", p_pca_24, width = 8.5, height = 5.5, dpi = 300)
+```
+
+```{r part1-heatmap-24, fig.width=9.5, fig.height=8}
+vsd_mat <- SummarizedExperiment::assay(vsd_24)
+cor_mat <- cor(vsd_mat, method = "pearson")
+
+ann_col <- metadata_24[, c("donor", "treatment", "method")]
+rownames(ann_col) <- metadata_24$sample_id
+
+ph_24 <- pheatmap(
+  cor_mat,
+  annotation_col = ann_col,
+  main           = "Pearsono koreliacija tarp 24 profilių (VST, 16 208 genai)",
+  fontsize       = 8,
+  fontsize_row   = 7,
+  fontsize_col   = 7,
+  border_color   = NA
+)
+ggsave("figures/part1_heatmap_24.png", plot = ph_24$gtable, width = 9.5, height = 8, dpi = 300)
+```
+
+**PCA ir koreliacijų šilumos žemėlapio aptarimas:** po filtravimo liko **`r sum(keep_24)`** iš **`r nrow(dds_24)`** bendrų genų. PCA grafike `PC1` (**`r percent_var[1]` %**) ir `PC2` (**`r percent_var[2]` %**) kartu paaiškina **`r sum(percent_var[1:2])` %** visos dispersijos, tačiau mėginiai griežtai atsiskiria į tris klasterius **pagal kvantifikavimo metodą**, o ne pagal biologiją (`Provided` kairėje, `featureCounts` dešinėje viršuje, `Salmon` apačioje). Net ir tų pačių 4 mėginių trijulės pilkomis linijomis ištemptos per visą PCA erdvę. Koreliacijų šilumos žemėlapyje per visus `r sum(keep_24)` genų matyti, kad `featureCounts` ir `Salmon` susigrupuoja į vieną šaką prieš `Provided`, nes abu naudoja tą pačią GENCODE v50 anotaciją. Be to, `Provided` bloke pastebima įdomi kokybės detalė: donoruose `N61311` ir `N061011` kartu grupuojasi `Control + Alb` bei `Dex + Alb_Dex`, o donoruose **`N052611` ir `N080611`** — atvirkščiai (`Control` su `Alb_Dex`, o `Dex` su `Alb`). Ši anomalija (tikėtina `Alb` ↔ `Alb_Dex` etikečių sukeitimas pradiniuose `GSE52778` duomenyse) neturi įtakos 2 daliai, nes joje naudojame tik `Control` ir `Dex` mėginius.
+
+### 1.4. Porinės koreliacijos, sklaidos grafikai ir didžiausi genų skirtumai
+
+```{r part1-pairwise-and-discrepancies, fig.width=10, fig.height=4.3}
+dds_24_filt <- estimateSizeFactors(dds_24_filt)
+sf_24       <- round(sizeFactors(dds_24_filt), 3)
+norm_24     <- DESeq2::counts(dds_24_filt, normalized = TRUE)
+
+pairs_to_check <- list(
+  c("Provided", "featureCounts"),
+  c("Provided", "Salmon"),
+  c("featureCounts", "Salmon")
+)
+
+comp_rows <- list()
+for (g in shared_gsms) {
+  for (pr in pairs_to_check) {
+    m1 <- pr[1]; m2 <- pr[2]
+    s1 <- paste0(g, "_", m1); s2 <- paste0(g, "_", m2)
+    diff_log2 <- log2(norm_24[, s2] + 1) - log2(norm_24[, s1] + 1)
+
+    comp_rows[[length(comp_rows) + 1]] <- data.frame(
+      geo_id           = g,
+      comparison       = paste(m1, "vs", m2),
+      pearson_vst      = round(cor(vsd_mat[, s1], vsd_mat[, s2], method = "pearson"), 4),
+      spearman_vst     = round(cor(vsd_mat[, s1], vsd_mat[, s2], method = "spearman"), 4),
+      median_abs_lfc   = round(median(abs(diff_log2)), 4),
+      n_gt_2fold       = sum(abs(diff_log2) > 1),
+      pct_gt_2fold     = round(100 * mean(abs(diff_log2) > 1), 2),
+      stringsAsFactors = FALSE
+    )
+  }
+}
+comp_table <- dplyr::bind_rows(comp_rows)
+write.csv(comp_table, "results/part1_pairwise_comparison.csv", row.names = FALSE)
+knitr::kable(comp_table, row.names = FALSE, caption = "Porinis metodų palyginimas 4 bendruose GSM mėginiuose (po DESeq2 sizeFactors normalizacijos)")
+
+# Vidutinės normalizuotos vertės kiekvienam metodui (4 bendri GSM)
+m_prov   <- rowMeans(norm_24[, paste0(shared_gsms, "_Provided")])
+m_fc     <- rowMeans(norm_24[, paste0(shared_gsms, "_featureCounts")])
+m_salmon <- rowMeans(norm_24[, paste0(shared_gsms, "_Salmon")])
+
+diff_df <- data.frame(
+  entrez_id        = names(m_prov),
+  mean_Provided    = m_prov,
+  mean_FC          = m_fc,
+  mean_Salmon      = m_salmon,
+  lfc_FC_vs_Prov   = log2((m_fc + 1) / (m_prov + 1)),
+  lfc_Sal_vs_Prov  = log2((m_salmon + 1) / (m_prov + 1)),
+  lfc_Sal_vs_FC    = log2((m_salmon + 1) / (m_fc + 1)),
+  stringsAsFactors = FALSE
+)
+diff_df$symbol <- AnnotationDbi::mapIds(
+  org.Hs.eg.db, keys = diff_df$entrez_id, column = "SYMBOL", keytype = "ENTREZID", multiVals = "first"
+)
+diff_df$genename <- AnnotationDbi::mapIds(
+  org.Hs.eg.db, keys = diff_df$entrez_id, column = "GENENAME", keytype = "ENTREZID", multiVals = "first"
+)
+diff_df$max_mean    <- pmax(diff_df$mean_Provided, diff_df$mean_FC, diff_df$mean_Salmon)
+diff_df$max_abs_lfc <- pmax(abs(diff_df$lfc_FC_vs_Prov), abs(diff_df$lfc_Sal_vs_Prov), abs(diff_df$lfc_Sal_vs_FC))
+
+top_diff <- diff_df %>%
+  dplyr::filter(max_mean > 500) %>%
+  dplyr::arrange(dplyr::desc(max_abs_lfc)) %>%
+  head(20)
+write.csv(top_diff, "results/part1_top20_discrepancy_genes.csv", row.names = FALSE)
+
+knitr::kable(
+  top_diff[, c("entrez_id", "symbol", "mean_Provided", "mean_FC", "mean_Salmon",
+               "lfc_FC_vs_Prov", "lfc_Sal_vs_Prov", "lfc_Sal_vs_FC")],
+  digits    = 2,
+  row.names = FALSE,
+  caption   = "Top 20 labiausiai tarp metodų besiskiriančių gausiai išreikštų genų (max vidurkis > 500)"
+)
+
+scat_df <- dplyr::bind_rows(
+  data.frame(comparison = "Provided vs featureCounts", x = log2(m_prov + 1), y = log2(m_fc + 1)),
+  data.frame(comparison = "Provided vs Salmon",        x = log2(m_prov + 1), y = log2(m_salmon + 1)),
+  data.frame(comparison = "featureCounts vs Salmon",   x = log2(m_fc + 1),   y = log2(m_salmon + 1))
+)
+scat_df$diff_gt_2fold <- abs(scat_df$y - scat_df$x) > 1
+
+p_scatter <- ggplot(scat_df, aes(x = x, y = y, color = diff_gt_2fold)) +
+  geom_point(alpha = 0.25, size = 0.6) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black") +
+  facet_wrap(~ comparison) +
+  scale_color_manual(values = c("FALSE" = "grey45", "TRUE" = "firebrick")) +
+  labs(
+    title = "Metodų palyginimas (4 bendrų GSM vidutinė normalizuota raiška)",
+    x     = "1 metodas: log2(norm. count + 1)",
+    y     = "2 metodas: log2(norm. count + 1)",
+    color = "|Δ log2| > 1 (>2×)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(legend.position = "bottom")
+
+print(p_scatter)
+ggsave("figures/part1_scatter_methods.png", p_scatter, width = 10, height = 4.2, dpi = 300)
+
+# Skaičiai „dingusių“ genų suvestinei
+n_fc_drop   <- sum(m_fc < 1 & m_prov > 100)
+n_both_drop <- sum(m_fc < 1 & m_salmon < 1 & m_prov > 100)
+n_sal_drop  <- sum(m_salmon < 1 & m_prov > 100)
+n_prov_drop <- sum(m_prov < 1 & m_salmon > 100)
+```
+
+**Sklaidos grafikų ir Top 20 skirtumų aptarimas:** dauguma genų rikiuojasi labai arti idealios įstrižainės `y = x`, tačiau didelį PCA atotrūkį sukuria keli šimtai „numestų“ genų, išsidėsčiusių prie pat ašių (raudoni taškai). Konkrečiai, **`r n_fc_drop`** genai turi vidurkį `< 1` `featureCounts`, bet `> 100` `Provided` (**`r n_both_drop`** genai — `< 1` abiejuose HW3 metoduose), **`r n_sal_drop`** genai yra `< 1` `Salmon`, bet `> 100` `Provided`, o atvirkštinių atvejų (`Provided < 1`, `Salmon > 100`) — tik **`r n_prov_drop`**.
+
+`DESeq2` `sizeFactors` efektyviai išlygino `GSM1275874` (`SRR1039520`) mastelio skirtumą (`Provided =` `r unname(sf_24["GSM1275874_Provided"])`, `featureCounts =` `r unname(sf_24["GSM1275874_featureCounts"])`, `Salmon =` `r unname(sf_24["GSM1275874_Salmon"])`), todėl šio mėginio koreliacijos praktiškai nesiskiria nuo kitų trijų.
+
+### 1.5. Atsakymai į 1 dalies klausimus
+
+* **Kaip klasteriuojasi mėginiai?** 24 profilių erdvėje jie grupuojasi griežtai pagal **kvantifikavimo metodą** (`Provided`, `featureCounts`, `Salmon`), o ne pagal donorą ar vaistą; koreliacijų šilumos žemėlapyje `featureCounts` ir `Salmon` sudaro bendrą klasterį atskirai nuo `Provided`.
+* **Kokie veiksniai paaiškina didžiausius skirtumus?** Didžiausią dispersiją lemia techniniai kvantifikavimo taisyklių ir genomo anotacijų skirtumai (GENCODE v50 vs senesnė pateiktos matricos anotacija), ypač keli šimtai genų, kurių raiška viename metode nukrenta iki ~0, o kitame viršija šimtus ar tūkstančius skaitymų.
+* **Kiek dispersijos paaiškina `PC1` ir `PC2`?** `PC1` paaiškina **`r percent_var[1]` %**, `PC2` — **`r percent_var[2]` %** (kartu — **`r sum(percent_var[1:2])` %**).
+* **Ar yra potencialių išskirčių?** Techninė išskirtis pagal bibliotekos dydį yra **`GSM1275874` (`SRR1039520`)** HW3 rinkinyje (maždaug ~40–45 % mažiau skaitymų ir mažiau išreikštų genų, tikėtina dėl `avgLength = 101` vs `126` *trimming* etape), tačiau po `sizeFactors` normalizacijos jos koreliacijos profilis su kitais metodais išlieka nuoseklus. Biologinė/metaduomenų anomalija `Provided` šilumos žemėlapyje — `N052611` ir `N080611` donorų `Alb` ir `Alb_Dex` mėginių apsikeitimas klasteriuose (2 dalyje šie mėginiai nenaudojami).
+* **Kaip kvantifikavimo metodai veikia rezultatus?** `Salmon` yra arčiau pateiktos matricos nei `featureCounts` (žemesnė mediana `|Δlog2|`, aukštesnė Pearsono ir Spearmano koreliacija). `featureCounts` be daugiareikšmių/persidengiančių skaitymų įskaitymo tikėtina atmetė dalį PAR1 genų (`CD99`, `SLC25A6`) ir persidengiančių lokusų (`EEF1G`, `MALAT1`). Be to, didžiąją dalį Top 20 skirtumų sudaro *readthrough* ir nekoduojantys genai (`INS-IGF2`, `TALAM1`, `BLOC1S5-TXNDC5` ir kt.), o `Salmon` turi atskirų anotacijos išimčių (pvz., `LINC01766`).
+* **Ką galima pasakyti apie duomenų kokybę ir nuoseklumą?** Bendras duomenų nuoseklumas per daugumą genų yra **aukštas** (porinės `VST` koreliacijos `~0,93–0,96`), todėl metodų atskyrimas PCA grafike nereiškia prastos duomenų kokybės — tai sistemingas anotacijų ir algoritmų skirtumo efektas. Dėl to 2 dalies diferencialinei raiškai būtina naudoti **vieno nuoseklaus šaltinio** (pateiktos matricos) duomenis, nemaišant skirtingų metodų skaičių tame pačiame statistiniame teste.
+
+---
+
+## 2. Diferencialinė genų raiškos analizė (`DESeq2`)
+
+### 2.1. Modelio dizainas ir biologinis klausimas
+
+Pagal užduoties sąlygas analizuojame **tik pateiktą matricą** ir **tik `Dex` prieš `Control`** (8 mėginiai: 4 `Control` + 4 `Dex`). Eksperimentinis modelis **neatsižvelgia į skirtumus tarp donorų**: `design = ~ treatment`.
+
+* **Statistinio modelio biologinis klausimas:** *„Kurie genai skiriasi savo vidutine raiška tarp deksametazonu veikiamų ir neveiktų žmogaus kvėpavimo takų lygiųjų raumenų ląstelių, neatsižvelgiant į individualų donoro foną?“*
+
+```{r part2-deseq2}
+meta_dex <- metadata[metadata$treatment %in% c("Control", "Dex"), ]
+meta_dex$treatment <- factor(meta_dex$treatment, levels = c("Control", "Dex"))
+meta_dex$donor     <- factor(meta_dex$donor)
+rownames(meta_dex) <- meta_dex$sample_id
+
+counts_dex <- as.matrix(counts[, meta_dex$sample_id])
+stopifnot(ncol(counts_dex) == 8, all(colnames(counts_dex) == meta_dex$sample_id),
+          all(counts_dex == round(counts_dex)))
+storage.mode(counts_dex) <- "integer"
+
+dds_dex  <- DESeqDataSetFromMatrix(countData = counts_dex, colData = meta_dex, design = ~ treatment)
+keep_dex <- rowSums(DESeq2::counts(dds_dex) >= 10) >= 4
+dds_dex  <- dds_dex[keep_dex, ]
+dds_dex  <- DESeq(dds_dex)
+
+# Nesutraukti Wald rezultatai (stat stulpelis būtinas GSEA) + apeglm LFC sutraukimas
+res_raw <- results(dds_dex, contrast = c("treatment", "Dex", "Control"), alpha = 0.05)
+res_shr <- lfcShrink(dds_dex, coef = "treatment_Dex_vs_Control", res = res_raw, type = "apeglm")
+
+res_dex_df           <- as.data.frame(res_shr)
+res_dex_df$entrez_id <- rownames(res_dex_df)
+res_dex_df$raw_lfc   <- res_raw[rownames(res_dex_df), "log2FoldChange"]
+res_dex_df$wald_stat <- res_raw[rownames(res_dex_df), "stat"]
+res_dex_df$symbol    <- AnnotationDbi::mapIds(
+  org.Hs.eg.db, keys = res_dex_df$entrez_id, column = "SYMBOL", keytype = "ENTREZID", multiVals = "first"
+)
+res_dex_df$genename  <- AnnotationDbi::mapIds(
+  org.Hs.eg.db, keys = res_dex_df$entrez_id, column = "GENENAME", keytype = "ENTREZID", multiVals = "first"
+)
+
+col_order  <- c("entrez_id", "symbol", "genename", "baseMean",
+                "log2FoldChange", "raw_lfc", "lfcSE", "wald_stat", "pvalue", "padj")
+res_dex_df <- res_dex_df[order(res_dex_df$padj, na.last = TRUE), col_order]
+write.csv(res_dex_df, "results/deseq2_Dex_vs_Control.csv", row.names = FALSE)
+
+# DEG atrankos slenksčiai
+sig_padj   <- !is.na(res_dex_df$padj) & res_dex_df$padj < 0.05
+sig_strict <- sig_padj & abs(res_dex_df$log2FoldChange) >= 1
+
+deg_summary_8 <- data.frame(
+  comparison      = "Dex_vs_Control (~ treatment)",
+  tested          = sum(!is.na(res_dex_df$padj)),
+  sig_padj05      = sum(sig_padj),
+  up_padj05       = sum(sig_padj & res_dex_df$log2FoldChange > 0),
+  down_padj05     = sum(sig_padj & res_dex_df$log2FoldChange < 0),
+  sig_padj05_lfc1 = sum(sig_strict),
+  up_lfc1         = sum(sig_strict & res_dex_df$log2FoldChange >= 1),
+  down_lfc1       = sum(sig_strict & res_dex_df$log2FoldChange <= -1)
+)
+write.csv(deg_summary_8, "results/deseq2_summary.csv", row.names = FALSE)
+
+knitr::kable(deg_summary_8, row.names = FALSE, caption = "DESeq2 rezultatų suvestinė (8 mėginiai, design = ~ treatment)")
+
+top10_tbl <- head(res_dex_df[, c("entrez_id", "symbol", "baseMean", "log2FoldChange", "padj")], 10)
+top10_tbl$baseMean       <- round(top10_tbl$baseMean, 2)
+top10_tbl$log2FoldChange <- round(top10_tbl$log2FoldChange, 2)
+top10_tbl$padj           <- formatC(top10_tbl$padj, format = "e", digits = 2)
+knitr::kable(
+  top10_tbl,
+  row.names = FALSE,
+  caption   = "Top 10 reikšmingiausių genų (Dex vs Control, apeglm)"
+)
+```
+
+**DEG atrankos kriterijų pagrindimas:**
+* **`padj < 0,05` (Benjamini–Hochberg FDR korekcija):** esant **`r deg_summary_8$tested`** vienu metu testuojamų genų, nepakoreguota `p < 0,05` riba duotų šimtus klaidingai teigiamų atradimų; FDR riba palaiko tikėtiną klaidingų atradimų dalį ties 5 %.
+* **`|log2FoldChange| ≥ 1` (po `apeglm` sutraukimo):** tai atitinka bent **2 kartų** raiškos pokytį ir atfiltruoja statistiškai reikšmingus, bet biologiškai silpnus svyravimus. `apeglm` stabilizuoja triukšmingus didelius įverčius mažos raiškos genams, neiškraipydamas `padj`.
+
+Iš **`r sum(keep_dex)`** filtravimo (`≥ 10` skaitymų bent 4 iš 8 mėginių) praėjusių genų ištestuota **`r deg_summary_8$tested`**. Vien pagal `padj < 0,05` reikšmingi **`r deg_summary_8$sig_padj05`** genai (`r deg_summary_8$up_padj05` aukštyn, `r deg_summary_8$down_padj05` žemyn), o pritaikius abu kriterijus (`padj < 0,05` ir `|log2FC| ≥ 1`) gauname **`r deg_summary_8$sig_padj05_lfc1`** griežtų DEG: **`r deg_summary_8$up_lfc1`** padidėjusios ir **`r deg_summary_8$down_lfc1`** sumažėjusios raiškos.
+
+### 2.2. `log2FoldChange` pasiskirstymas ir Volcano grafikas
+
+```{r part2-lfc-hist, fig.width=8, fig.height=4.8}
+lfc_plot_df <- dplyr::filter(res_dex_df, !is.na(padj))
+lfc_vals <- lfc_plot_df$log2FoldChange[!is.na(lfc_plot_df$log2FoldChange)]
+
+lfc_stat_tbl <- data.frame(
+  Min      = round(min(lfc_vals), 3),
+  Q1       = round(as.numeric(quantile(lfc_vals, 0.25)), 3),
+  Mediana  = round(median(lfc_vals), 3),
+  Vidurkis = round(mean(lfc_vals), 3),
+  Q3       = round(as.numeric(quantile(lfc_vals, 0.75)), 3),
+  Max      = round(max(lfc_vals), 3)
+)
+knitr::kable(lfc_stat_tbl, row.names = FALSE, caption = "log2FoldChange (apeglm) pasiskirstymo pagrindinė statistika")
+
+p_lfc_hist <- ggplot(lfc_plot_df, aes(x = log2FoldChange)) +
+  geom_histogram(binwidth = 0.2, fill = "steelblue", color = "white", alpha = 0.85) +
+  geom_vline(xintercept = c(-1, 0, 1), linetype = c("dashed", "solid", "dashed"),
+             color = c("firebrick", "black", "firebrick")) +
+  coord_cartesian(xlim = c(-5, 5)) +
+  labs(
+    title = "log2 Fold Change pasiskirstymas: Dex vs Control (apeglm, ~ treatment)",
+    x     = "log2 Fold Change (apeglm)",
+    y     = "Genų skaičius"
+  ) +
+  theme_bw(base_size = 12)
+
+print(p_lfc_hist)
+ggsave("figures/part2_lfc_distribution.png", p_lfc_hist, width = 8, height = 5, dpi = 300)
+```
+
+**Histogramos aptarimas:** `log2FoldChange` pasiskirstymas yra ryškiai sutelktas ir beveik simetriškas aplink nulį (`mediana =` `r lfc_stat_tbl$Mediana`, `IQR =` `r round(lfc_stat_tbl$Q3 - lfc_stat_tbl$Q1, 3)`), kas patvirtina sėkmingą bibliotekos dydžių normalizaciją ir tai, kad dauguma genų nekinta. Tačiau matoma šiek tiek ilgesnė dešinė uodega (`Max =` `r lfc_stat_tbl$Max` vs `Min =` `r lfc_stat_tbl$Min`) — deksametazonas dalį tikslinių genų (pvz., `ZBTB16`, `SPARCL1`) sužadina dešimtimis ar daugiau nei šimtu kartų.
+
+```{r part2-volcano, fig.width=8.5, fig.height=6}
+volc_df <- lfc_plot_df %>%
+  dplyr::mutate(
+    neg_log10_padj = -log10(pmax(padj, 1e-300)),
+    status = dplyr::case_when(
+      padj < 0.05 & log2FoldChange >= 1  ~ "Padidėjęs (LFC ≥ 1)",
+      padj < 0.05 & log2FoldChange <= -1 ~ "Sumažėjęs (LFC ≤ -1)",
+      padj < 0.05                        ~ "Reikšmingas (|LFC| < 1)",
+      TRUE                               ~ "Nereikšmingas"
+    )
+  )
+
+volc_labels <- volc_df %>%
+  dplyr::filter(padj < 0.05, abs(log2FoldChange) >= 1, !is.na(symbol)) %>%
+  dplyr::arrange(padj) %>%
+  head(10)
+
+p_volcano <- ggplot(volc_df, aes(x = log2FoldChange, y = neg_log10_padj, color = status)) +
+  geom_point(alpha = 0.5, size = 1.1) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey35") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey35") +
+  geom_text(data = volc_labels, aes(label = symbol),
+            size = 2.8, vjust = -0.8, show.legend = FALSE, check_overlap = TRUE) +
+  scale_color_manual(values = c(
+    "Padidėjęs (LFC ≥ 1)"     = "firebrick",
+    "Sumažėjęs (LFC ≤ -1)"    = "steelblue",
+    "Reikšmingas (|LFC| < 1)" = "goldenrod3",
+    "Nereikšmingas"           = "grey70"
+  )) +
+  labs(
+    title = "Volcano grafikas: Dex vs Control (DESeq2 + apeglm, ~ treatment)",
+    x     = "log2 Fold Change (apeglm)",
+    y     = "-log10(padj)",
+    color = "Kategorija"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(p_volcano)
+ggsave("figures/part2_volcano_dex.png", p_volcano, width = 8.5, height = 6, dpi = 300)
+```
+
+**Volcano grafiko aptarimas:** grafikas aiškiai sujungia pokyčio dydį (`x` ašis) ir statistinį reikšmingumą (`y` ašis). Ryškus raudonų (`r deg_summary_8$up_lfc1` UP) ir mėlynų (`r deg_summary_8$down_lfc1` DOWN) taškų debesis rodo platų deksametazono transkripcinį poveikį, o aukščiausiai viršuje dominuoja sužadinti genai (`SPARCL1`, `MT1X`, `STOM`, `PHC2`, `PER1`, `SMIM3`, `MT2A`, `ABAT`, `DUSP1`) ir vienas stipriausių slopinamųjų (`ARHGEF2`, `LFC = -1,01`). Geltoni taškai atitinka statistiškai reikšmingus, bet mažesnio nei 2× pokyčio genus.
+
+### 2.3. Top 30 DEG šilumos žemėlapis ir 3 biologiškai įdomių genų raiška
+
+```{r part2-heatmap, fig.width=8.5, fig.height=7.5}
+vsd_dex <- vst(dds_dex, blind = FALSE)
+
+top30_dex <- res_dex_df %>%
+  dplyr::filter(!is.na(padj), padj < 0.05, abs(log2FoldChange) >= 1) %>%
+  dplyr::arrange(padj) %>%
+  head(30)
+
+hm_mat <- SummarizedExperiment::assay(vsd_dex)[top30_dex$entrez_id, , drop = FALSE]
+rownames(hm_mat) <- ifelse(is.na(top30_dex$symbol), top30_dex$entrez_id, top30_dex$symbol)
+
+ann_dex <- meta_dex[, c("treatment", "donor")]
+rownames(ann_dex) <- meta_dex$sample_id
+
+ph_dex <- pheatmap(
+  hm_mat,
+  scale          = "row",
+  annotation_col = ann_dex,
+  main           = "Top 30 DEG: Dex vs Control (VST, eilutės z-įvertis)",
+  fontsize_row   = 8,
+  fontsize_col   = 9,
+  border_color   = NA
+)
+ggsave("figures/part2_heatmap_top30_dex.png", plot = ph_dex$gtable, width = 8.5, height = 7.5, dpi = 300)
+```
+
+**Šilumos žemėlapio aptarimas:** visi 8 mėginiai nepriekaištingai atsiskiria į dvi pagrindines šakas pagal `treatment` (4 `Control` vs 4 `Dex`), nepriklausomai nuo donoro — vadinasi, šių 30 genų signalas gerokai stipresnis už tarppacientinius skirtumus. Eilutės z-įvertis leidžia palyginti kryptį ir nuoseklumą tarp visų keturių donorų vienodu masteliu.
+
+```{r part2-selected-boxplots, fig.width=9.5, fig.height=4.8}
+norm_dex <- DESeq2::counts(dds_dex, normalized = TRUE)
+
+candidate_symbols <- c("ZBTB16", "CRISPLD2", "FKBP5", "DUSP1")
+selected_genes <- res_dex_df %>%
+  dplyr::filter(symbol %in% candidate_symbols,
+                !is.na(padj), padj < 0.05, abs(log2FoldChange) >= 1) %>%
+  dplyr::arrange(padj) %>%
+  head(3)
+
+sel_tbl <- selected_genes[, c("entrez_id", "symbol", "genename", "baseMean", "log2FoldChange", "padj")]
+sel_tbl$baseMean       <- round(sel_tbl$baseMean, 2)
+sel_tbl$log2FoldChange <- round(sel_tbl$log2FoldChange, 2)
+sel_tbl$padj           <- formatC(sel_tbl$padj, format = "e", digits = 2)
+knitr::kable(
+  sel_tbl,
+  row.names = FALSE,
+  caption   = "3 pasirinkti biologiškai įdomūs gliukokortikoidų atsako genai"
+)
+
+sel_long <- dplyr::bind_rows(lapply(seq_len(nrow(selected_genes)), function(i) {
+  eid <- selected_genes$entrez_id[i]
+  sym <- ifelse(is.na(selected_genes$symbol[i]), eid, selected_genes$symbol[i])
+  data.frame(
+    symbol    = sym,
+    sample_id = meta_dex$sample_id,
+    donor     = meta_dex$donor,
+    treatment = meta_dex$treatment,
+    log2_norm = log2(norm_dex[eid, meta_dex$sample_id] + 1)
+  )
+}))
+
+p_box <- ggplot(sel_long, aes(x = treatment, y = log2_norm)) +
+  geom_boxplot(aes(fill = treatment), alpha = 0.35, outlier.shape = NA, width = 0.55) +
+  geom_jitter(aes(color = donor), width = 0.12, size = 3.2) +
+  facet_wrap(~ symbol, scales = "free_y") +
+  labs(
+    title = "Pasirinktų Dex atsako genų raiška (Control vs Dex)",
+    x     = "Gydymas",
+    y     = "log2(normalizuotas skaičius + 1)",
+    fill  = "Gydymas",
+    color = "Donoras"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+print(p_box)
+ggsave("figures/part2_selected_genes_boxplot.png", p_box, width = 9.5, height = 4.8, dpi = 300)
+```
+
+**Boxplot grafiko aptarimas ir 3 genų pasirinkimo pagrindimas:** visuose trijuose genuose `Control` ir `Dex` taškų debesys visiškai nepersidengia ir pakyla kiekviename iš 4 donorų. Šie trys genai parinkti kaip klasikiniai gliukokortikoidų receptoriaus (GR) atsako žymenys (dažnai minimi ir `GSE52778` kontekste):
+* **`DUSP1`** (`LFC = +2,93`, `~7,6× ↑`): dvigubo specifiškumo fosfatazė, slopinanti MAPK signalizaciją — vienas pagrindinių priešuždegiminio gliukokortikoidų poveikio mechanizmų.
+* **`FKBP5`** (`LFC = +3,89`, `~14,8× ↑`): ko-šaperonas, tiesiogiai sąveikaujantis su gliukokortikoidų receptoriaus kompleksu ir veikiantis kaip neigiamo grįžtamojo ryšio indikatorius.
+* **`ZBTB16`** (`LFC = +7,05`, `~132,9× ↑`): transkripcijos reguliatorius, pasižymintis ypač stipria indukcija visuose keturiuose donoruose (iš labai žemo bazinio lygio `Control` grupėje).
+
+### 2.4. Pagrindiniai analizės ribotumai
+
+1. **Neįvertintas donoro efektas (`~ treatment`):** kadangi kiekvienas donoras turi ir `Control`, ir `Dex` mėginį, ignoruojant `donor` faktorių tarppacientinė variacija (pvz., baziniai, genetiniai ar lyties skirtumai, kaip `XIST` donore `N061011`) patenka į liekamąją paklaidą. Tai gali sumažinti statistinę galią vidutinio efekto genams (o kartu paslėpti kai kuriuos porinius pokyčius).
+2. **Mažas mėginių skaičius (`n = 4` grupėje):** net ir su `DESeq2` dispersijos stabilizavimu, 4 replikatai riboja jautrumą silpnesniems ar didesnę dispersiją turintiems genams ir didina jautrumą pavieniams išskirtiniams donorams.
+3. **Viena dozė ir vienas ekspozicijos laikas:** rezultatai atspindi konkretų *in vitro* eksperimento tašką žmogaus kvėpavimo takų lygiųjų raumenų ląstelėse, todėl negali būti tiesiogiai apibendrinti visam plaučių audiniui ar lėtiniam vartojimui *in vivo*.
+4. **Ankstyvojo ir vėlyvojo atsako susimaišymas:** vienas matavimas neatskiria tiesioginių GR taikinių nuo antrinės transkripcinės kaskados.
+
+---
+
+## 3. Funkcinio praturtinimo analizė (ORA ir GSEA)
+
+### 3.1. ORA su GO Biological Process (BP)
+
+* **DEG atranka:** naudoti abu 2 dalies kriterijai (`padj < 0,05` ir `|log2FC| ≥ 1`, iš viso **`r deg_summary_8$sig_padj05_lfc1`** genai: **`r deg_summary_8$up_lfc1`** UP ir **`r deg_summary_8$down_lfc1`** DOWN).
+* **Foninis genų sąrašas (`universe`):** visi **`r deg_summary_8$tested`** `DESeq2` ištestuoti genai (`!is.na(padj)`), o ne visas žmogaus genomas. Tai būtina, nes mes norime žinoti, kurie procesai praturtinti *tarp šiose plaučių ląstelėse realiai išreikštų ir ištestuotų genų*, išvengiant dirbtinio praturtinimo vien dėl audiniui būdingos ekspresijos.
+
+```{r part3-ora, fig.width=9.5, fig.height=6.5}
+universe_genes <- res_dex_df$entrez_id[!is.na(res_dex_df$padj)]
+deg_all        <- res_dex_df$entrez_id[sig_strict]
+deg_up         <- res_dex_df$entrez_id[sig_strict & res_dex_df$log2FoldChange >= 1]
+deg_down       <- res_dex_df$entrez_id[sig_strict & res_dex_df$log2FoldChange <= -1]
+
+run_go_ora <- function(genes, tag) {
+  if (length(genes) < 10) return(NULL)
+  ego <- enrichGO(
+    gene          = genes,
+    universe      = universe_genes,
+    OrgDb         = org.Hs.eg.db,
+    keyType       = "ENTREZID",
+    ont           = "BP",
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.05,
+    qvalueCutoff  = 0.05,
+    readable      = TRUE
+  )
+  ego_df <- as.data.frame(ego)
+  if (nrow(ego_df) > 0) {
+    write.csv(ego_df, file.path("results", paste0("ora_go_bp_", tag, ".csv")), row.names = FALSE)
+  }
+  ego
+}
+
+ego_all  <- run_go_ora(deg_all,  "all")
+ego_up   <- run_go_ora(deg_up,   "up")
+ego_down <- run_go_ora(deg_down, "down")
+
+ora_all_tbl <- head(as.data.frame(ego_all)[, c("ID", "Description", "GeneRatio", "p.adjust", "Count")], 10)
+ora_all_tbl$p.adjust <- formatC(ora_all_tbl$p.adjust, format = "e", digits = 2)
+knitr::kable(
+  ora_all_tbl,
+  row.names = FALSE,
+  caption   = paste0("ORA GO BP (visi DEG): Top 10 iš ", nrow(as.data.frame(ego_all)), " reikšmingų terminų")
+)
+
+# 1 vizualizacija: dotplot (ALL)
+p_ora_dot <- enrichplot::dotplot(ego_all, showCategory = 15) +
+  ggtitle("ORA GO BP (dotplot): Dex vs Control – visi DEG (|LFC| ≥ 1)")
+print(p_ora_dot)
+ggsave("figures/part3_ora_go_bp_all_dotplot.png", p_ora_dot, width = 9.5, height = 6.5, dpi = 300)
+
+# 2 vizualizacija: barplot (ALL)
+p_ora_bar <- barplot(ego_all, showCategory = 15) +
+  ggtitle("ORA GO BP (barplot): Dex vs Control – visi DEG (|LFC| ≥ 1)")
+print(p_ora_bar)
+ggsave("figures/part3_ora_go_bp_all_barplot.png", p_ora_bar, width = 9.5, height = 6.5, dpi = 300)
+
+# 3 vizualizacija: emapplot (GO terminų panašumo tinklas)
+ego_all_sim <- enrichplot::pairwise_termsim(ego_all)
+p_ora_emap  <- enrichplot::emapplot(ego_all_sim, showCategory = 15) +
+  ggtitle("ORA GO BP (emapplot): susijusių procesų tinklas")
+print(p_ora_emap)
+ggsave("figures/part3_ora_go_bp_all_emapplot.png", p_ora_emap, width = 9.5, height = 7.5, dpi = 300)
+```
+
+```{r part3-ora-up-down, fig.width=9.5, fig.height=6.2}
+ora_up_tbl <- head(as.data.frame(ego_up)[, c("ID", "Description", "GeneRatio", "p.adjust", "Count")], 8)
+ora_up_tbl$p.adjust <- formatC(ora_up_tbl$p.adjust, format = "e", digits = 2)
+knitr::kable(
+  ora_up_tbl,
+  row.names = FALSE,
+  caption   = paste0("ORA GO BP (UP, LFC ≥ 1): Top 8 iš ", nrow(as.data.frame(ego_up)), " reikšmingų terminų")
+)
+p_ora_up <- enrichplot::dotplot(ego_up, showCategory = 15) +
+  ggtitle("ORA GO BP: padidėjusios raiškos DEG (LFC ≥ 1)")
+print(p_ora_up)
+ggsave("figures/part3_ora_go_bp_up_dotplot.png", p_ora_up, width = 9.5, height = 6.5, dpi = 300)
+
+ora_dn_tbl <- head(as.data.frame(ego_down)[, c("ID", "Description", "GeneRatio", "p.adjust", "Count")], 8)
+ora_dn_tbl$p.adjust <- formatC(ora_dn_tbl$p.adjust, format = "e", digits = 2)
+knitr::kable(
+  ora_dn_tbl,
+  row.names = FALSE,
+  caption   = paste0("ORA GO BP (DOWN, LFC ≤ -1): Top 8 iš ", nrow(as.data.frame(ego_down)), " reikšmingų terminų")
+)
+p_ora_down <- enrichplot::dotplot(ego_down, showCategory = 15) +
+  ggtitle("ORA GO BP: sumažėjusios raiškos DEG (LFC ≤ -1)")
+print(p_ora_down)
+ggsave("figures/part3_ora_go_bp_down_dotplot.png", p_ora_down, width = 9.5, height = 6.5, dpi = 300)
+```
+
+**ORA grafikų ir `UP` vs `DOWN` aptarimas:** `dotplot` vienu metu rodo santykinę dalį (`GeneRatio`), absoliutų genų skaičių (`Count`) ir `p.adjust`; `barplot` patogiai palygina genų skaičių reikšmingiausiuose terminuose; `emapplot` atskleidžia, kad daugelis GO BP terminų tarpusavyje stipriai persidengia ir sudaro kelias temas (kraujagyslių / kraujotakos procesai, migracijos ir lokomocijos slopinimas, neuronų projekcijų / aksonų morfogenezė).
+
+Išskyrus kryptis matyti **aiškus biologinis skirtumas**:
+* **Padidėjusios raiškos genai (`UP`, `r nrow(as.data.frame(ego_up))` terminų):** dominuoja atsakas į hormonų ir gliukokortikoidų stimulus (`cellular response to hormone stimulus`, `cellular response to glucocorticoid stimulus`), metalų jonų streso ir detoksikacijos keliai (susiję su metalotioneinais `MT1X`, `MT2A` iš Top 10 sąrašo) bei neigiamas ląstelių judrumo ir migracijos reguliavimas.
+* **Sumažėjusios raiškos genai (`DOWN`, `r nrow(as.data.frame(ego_down))` terminų):** vyrauja aksonų / neuronų projekcijų nukreipimo ir morfogenezės procesai bei kraujagyslių vystymasis / angiogenezė. Kadangi `DOWN` sąraše beveik trigubai daugiau terminų nei `UP`, būtent jie stipriai dominuoja bendrame `ALL` (`r nrow(as.data.frame(ego_all))` terminų) grafike.
+
+### 3.2. GSEA su MSigDB Hallmark genų rinkiniais
+
+* **Rikiavimo metrikos pasirinkimas:** naudojame nesutrauktą `DESeq2` **Wald statistiką (`wald_stat = raw_lfc / lfcSE`)**, nes ji vienu skaičiumi sujungia tiek pokyčio **kryptį** (`+`/`−`), tiek **statistinį patikimumą** (silpnai išreikšti triukšmingi genai su dideliu `lfcSE` automatiškai pasislenka arčiau nulio). Skirtingai nei ORA, GSEA analizė nereikalauja savavališko `padj` / `LFC` slenksčio — ji įvertina visus **`r sum(!is.na(res_dex_df$wald_stat) & is.finite(res_dex_df$wald_stat))`** ištestuotus genus. *(Pastaba: dėl ~0,03 % tikslių `wald_stat` sutapimų ~5 genuose gali pasirodyti `prepare_gsea_inputs` įspėjimas apie „ties“ — tokio masto sutapimai bendro vaizdo praktiškai nekeičia.)*
+
+```{r part3-gsea, fig.width=9.5, fig.height=6.2}
+# Automatinis suderinamumas tarp senesnės ir v10+ / v26+ msigdbr versijų
+if ("collection" %in% names(formals(msigdbr::msigdbr))) {
+  hallmark_raw <- msigdbr::msigdbr(species = "Homo sapiens", collection = "H")
+} else {
+  hallmark_raw <- msigdbr::msigdbr(species = "Homo sapiens", category = "H")
+}
+entrez_col <- if ("ncbi_gene" %in% colnames(hallmark_raw)) "ncbi_gene" else "entrez_gene"
+
+term2gene_h <- unique(data.frame(
+  term             = as.character(hallmark_raw$gs_name),
+  gene             = as.character(hallmark_raw[[entrez_col]]),
+  stringsAsFactors = FALSE
+))
+term2gene_h <- dplyr::filter(term2gene_h, !is.na(gene), gene != "")
+
+rank_df <- res_dex_df %>%
+  dplyr::filter(!is.na(wald_stat), is.finite(wald_stat), !is.na(entrez_id)) %>%
+  dplyr::arrange(dplyr::desc(abs(wald_stat))) %>%
+  dplyr::distinct(entrez_id, .keep_all = TRUE)
+
+gene_list <- sort(setNames(rank_df$wald_stat, as.character(rank_df$entrez_id)), decreasing = TRUE)
+
+set.seed(42)
+gsea_h <- clusterProfiler::GSEA(
+  geneList      = gene_list,
+  TERM2GENE     = term2gene_h,
+  minGSSize     = 15,
+  maxGSSize     = 500,
+  pvalueCutoff  = 0.05,
+  pAdjustMethod = "BH",
+  verbose       = FALSE
+)
+
+gsea_h_read <- clusterProfiler::setReadable(gsea_h, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+gsea_df     <- as.data.frame(gsea_h_read)
+write.csv(gsea_df, "results/gsea_hallmark.csv", row.names = FALSE)
+
+gsea_tbl <- gsea_df[, c("ID", "setSize", "NES", "p.adjust")]
+gsea_tbl$NES      <- round(gsea_tbl$NES, 2)
+gsea_tbl$p.adjust <- formatC(gsea_tbl$p.adjust, format = "e", digits = 2)
+knitr::kable(
+  gsea_tbl,
+  row.names = FALSE,
+  caption   = paste0("GSEA MSigDB Hallmark: reikšmingi rinkiniai (padj < 0,05; iš viso ",
+                     nrow(gsea_df), ": ", sum(gsea_df$NES > 0), " NES > 0 ir ",
+                     sum(gsea_df$NES < 0), " NES < 0)")
+)
+
+# 1 vizualizacija: NES stulpelinis grafikas
+gsea_plot_df <- gsea_df %>%
+  dplyr::mutate(
+    pathway_clean = gsub("_", " ", sub("^HALLMARK_", "", ID)),
+    direction     = ifelse(NES > 0, "Aktyvuotas (NES > 0)", "Slopinamas (NES < 0)")
+  ) %>%
+  dplyr::arrange(NES)
+gsea_plot_df$pathway_clean <- factor(gsea_plot_df$pathway_clean, levels = gsea_plot_df$pathway_clean)
+
+p_gsea_bar <- ggplot(gsea_plot_df, aes(x = NES, y = pathway_clean, fill = direction)) +
+  geom_col(width = 0.72) +
+  geom_vline(xintercept = 0, color = "black") +
+  scale_fill_manual(values = c(
+    "Aktyvuotas (NES > 0)" = "firebrick",
+    "Slopinamas (NES < 0)" = "steelblue"
+  )) +
+  labs(
+    title = "GSEA (MSigDB Hallmark): Dex vs Control (padj < 0,05)",
+    x     = "Normalizuotas praturtinimo įvertis (NES)",
+    y     = "Hallmark genų rinkinys",
+    fill  = "Kryptis"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(legend.position = "bottom")
+
+print(p_gsea_bar)
+ggsave("figures/part3_gsea_hallmark_nes_barplot.png", p_gsea_bar,
+       width = 9.5, height = max(4.5, 0.28 * nrow(gsea_plot_df) + 1.5), dpi = 300)
+```
+
+```{r part3-gsea-curves, fig.width=9.5, fig.height=7}
+# 2 vizualizacija: gseaplot2 kreivės 2 stipriausiems teigiamiems ir 1 neigiamam keliui
+pos_ids <- gsea_df %>% dplyr::filter(NES > 0) %>% dplyr::arrange(dplyr::desc(NES)) %>% head(2) %>% dplyr::pull(ID)
+neg_ids <- gsea_df %>% dplyr::filter(NES < 0) %>% dplyr::arrange(NES) %>% head(1) %>% dplyr::pull(ID)
+selected_h_ids <- unique(c(pos_ids, neg_ids))
+
+p_gsea_curves <- enrichplot::gseaplot2(
+  gsea_h_read,
+  geneSetID    = selected_h_ids,
+  title        = "GSEA praturtinimo kreivės: pasirinkti Hallmark keliai",
+  pvalue_table = TRUE
+)
+print(p_gsea_curves)
+
+png("figures/part3_gsea_hallmark_curves.png", width = 2600, height = 1900, res = 250)
+print(p_gsea_curves)
+dev.off()
+```
+
+**GSEA grafikų aptarimas:** stulpeliniame grafike iš **`r nrow(gsea_df)`** reikšmingų MSigDB Hallmark rinkinių net **`r sum(gsea_df$NES > 0)`** yra teigiamai praturtinti (`NES > 0`), o tik **`r sum(gsea_df$NES < 0)`** — neigiamai (`HALLMARK_E2F_TARGETS`, `NES = -1,35`). `gseaplot2` kreivės vizualiai parodo, kaip `HALLMARK_ADIPOGENESIS` (`NES = +2,11`) ir `HALLMARK_TNFA_SIGNALING_VIA_NFKB` (`NES = +1,91`) genai susikaupia reitinguoto sąrašo **kairiajame** (Dex sužadintame) krašte, o `HALLMARK_E2F_TARGETS` genai — **dešiniajame** (slopinamame) krašte. Teigiamą `HALLMARK_TNFA_SIGNALING_VIA_NFKB` kryptį (nors deksametazonas tradiciškai laikomas priešuždegiminiu vaistu) verta patikrinti per `core_enrichment` genus žemiau — dažnai ją traukia bendri ankstyvojo atsako ir streso reguliatoriai.
+
+### 3.3. ORA ir GSEA rezultatų palyginimas
+
+```{r part3-ora-vs-gsea-check}
+# Patikriname, kiek pasirinktų Hallmark kelių core_enrichment genų buvo ORA DEG sąraše
+deg_symbols <- na.omit(res_dex_df$symbol[sig_strict])
+check_paths <- c("HALLMARK_ADIPOGENESIS", "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+                 "HALLMARK_OXIDATIVE_PHOSPHORYLATION", "HALLMARK_E2F_TARGETS")
+check_paths <- intersect(check_paths, gsea_df$ID)
+
+overlap_tbl <- dplyr::bind_rows(lapply(check_paths, function(pid) {
+  row_g <- gsea_df[gsea_df$ID == pid, ]
+  core  <- unlist(strsplit(row_g$core_enrichment, "/"))
+  in_deg <- intersect(as.character(deg_symbols), core)
+  data.frame(
+    Hallmark_kelias = gsub("_", " ", sub("^HALLMARK_", "", pid)),
+    NES             = round(row_g$NES, 2),
+    Core_genu_sk    = length(core),
+    Is_ju_ORA_DEG   = length(in_deg),
+    Pavyzdziai_top  = paste(head(in_deg, 6), collapse = ", "),
+    stringsAsFactors = FALSE
+  )
+}))
+knitr::kable(overlap_tbl, row.names = FALSE, caption = "Kiek GSEA branduolio (core_enrichment) genų pateko į griežtų ORA DEG sąrašą")
+```
+
+* **Panašumai:** abu metodai nuosekliai parodo: (1) **hormonų / steroidinių receptorių atsaką** (`cellular response to hormone/glucocorticoid stimulus` ORA UP vs `HALLMARK_ANDROGEN_RESPONSE` GSEA, nes branduoliniai receptoriai dalijasi dalimi taikinių), (2) **ląstelių streso ir detoksikacijos programas** (metalų jonų / neorganinių junginių atsakas ORA UP vs `REACTIVE_OXYGEN_SPECIES_PATHWAY`, `XENOBIOTIC_METABOLISM`, `HYPOXIA`, `UV_RESPONSE` GSEA), bei (3) **proliferacijos / ląstelių ciklo stabdymą** (`regulation of epithelial cell proliferation` ir migracijos slopinimas ORA vs neigiamas `HALLMARK_E2F_TARGETS` GSEA).
+* **Skirtumai ir jų priežastys:**
+  * **GSEA aptiko metabolinio persitvarkymo kelius**, kurių beveik nematyti Top ORA GO BP sąraše (`HALLMARK_ADIPOGENESIS`, `OXIDATIVE_PHOSPHORYLATION`, `FATTY_ACID_METABOLISM`, `BILE_ACID_METABOLISM`). Kaip matyti aukščiau esančioje lentelėje, didelė dalis jų `core_enrichment` genų nepraėjo griežtos `|LFC| ≥ 1` ribos, todėl ORA jų „nemato“, nors koordinuotas nedidelių pokyčių poslinkis GSEA analizėje yra labai ryškus.
+  * **ORA detaliau atskleidė slopinamus morfologinius procesus** (`axon guidance`, `neuron projection morphogenesis`, `vasculature development`, `angiogenesis`), kurie sudaro didelę dalį iš `r nrow(as.data.frame(ego_down))` `DOWN` GO BP terminų, bet neturi tiesioginio vienas-prie-vieno atitikmens 50 bendrinių MSigDB Hallmark rinkinių rinkinyje.
+  * **Duomenų bazių detalumas:** GO BP turi tūkstančius hierarchinių, persidengiančių terminų, todėl grafikuose kartojasi artimos sąvokos (pvz., `cell motility` / `locomotion` / `migration`), o Hallmark pateikia kompaktiškus, mažai dubliuojamus biologinius kelius.
+
+---
+
+## 4. Pagrindinės išvados
+
+1. **Kvantifikavimo metodas yra didžiausias variacijos šaltinis 24 profilių palyginime** (`PC1 =` `r percent_var[1]` %, `PC2 =` `r percent_var[2]` %), tačiau bendras sutapimas per daugumą genų aukštas (`VST` koreliacijos `~0,93–0,96`). `Salmon` yra arčiau pateiktos matricos nei `featureCounts`; pagrindinius atotrūkius lemia *readthrough* anotacijos ir `featureCounts` atmesti *MultiMapping*/persidengiantys lokusai.
+2. **Deksametazonas sukelia ryškų transkripcinį atsaką** (`design = ~ treatment`, 8 mėginiai): **`r deg_summary_8$sig_padj05_lfc1`** griežtų DEG (`r deg_summary_8$up_lfc1` UP, `r deg_summary_8$down_lfc1` DOWN), tarp jų klasikiniai GR atsako žymenys **`DUSP1`**, **`FKBP5`** ir **`ZBTB16`**.
+3. **ORA ir GSEA papildo vienas kitą:** ORA išryškina stipriausius hormonų/gliukokortikoidų, metalų jonų streso ir slopinamus kraujagyslių/morfogenezės procesus, o GSEA papildomai pagauna koordinuotus metabolinius pokyčius (`ADIPOGENESIS`, `OXIDATIVE_PHOSPHORYLATION`, `FATTY_ACID_METABOLISM`) bei ląstelių ciklo slopinimą (`E2F_TARGETS`).
+
+---
+
+## 5. Sesijos informacija (reprodukuojamumui)
+
+```{r session-info}
+sessionInfo()
+```

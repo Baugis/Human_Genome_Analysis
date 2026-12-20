@@ -18,3 +18,7 @@ commands_history.txt
 *.gtf.gz
 *.bed
 HW4/data/
+HW4/hw3_data/quant/counts/gene_counts.txt
+HW4/data/DEG_data_lung_V3.tsv
+.RData
+.Rhistory
