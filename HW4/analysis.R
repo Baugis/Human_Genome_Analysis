@@ -100,3 +100,7 @@ colnames(fc_counts) <- sub(".*(SRR[0-9]+).*", "\\1", colnames(fc_counts))
 
 
 
+fc_slim <- cbind(Geneid = fc_raw$Geneid, Length = fc_raw$Length, fc_counts)
+write.table(fc_slim, "hw3_data/featureCounts_clean.tsv",
+            sep = "\t", quote = FALSE, row.names = FALSE)
+
