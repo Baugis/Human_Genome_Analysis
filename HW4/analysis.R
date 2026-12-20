@@ -77,3 +77,26 @@ if (!file.exists(meta_file)) {
 }
 
 print(metadata)
+
+# nuskaitom tabuliacija atskirta failą į data frame lentelę
+fc_raw <- read.delim(
+  "hw3_data/quant/counts/gene_counts.txt",
+  comment.char = "#",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+
+# paima visas eilutes ir tik 7-10 stulpelius. Pirmi 6 stulpeliai yra
+# GenID Chr, Statm, End, Strand, Length
+fc_counts <- fc_raw[, 7:10]    
+rownames(fc_counts) <- fc_raw$Geneid
+
+# regex paieška ir pakeitimas, kad iš ilgo BAM kelio liktų tik SRR.....
+# .* - bet kokie simboliai prieš SRR ir po skaičių
+# (SRR[0-9]+) - pirmoji grupė vienas ir daugiua skaičių
+# \\1 pakeičia visą eilutę su tuo kas yra pirmoje grupėje
+colnames(fc_counts) <- sub(".*(SRR[0-9]+).*", "\\1", colnames(fc_counts))
+
+
+
